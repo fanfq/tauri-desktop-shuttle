@@ -1,0 +1,179 @@
+name: Build desktop installers
+
+on:
+  # 手动构建只保留 artifacts；版本标签构建额外生成 Release 草稿。
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+# 打包无需写仓库；写权限仅授予最后的草稿任务。
+permissions:
+  contents: read
+
+# 同一标签的重跑串行执行，避免同时写入同一个 Release。
+concurrency:
+  group: desktop-build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate version and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      release: ${{ steps.metadata.outputs.release }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Validate Tauri version and release tag
+        id: metadata
+        run: node .github/scripts/build-metadata.mjs
+      - name: Test build metadata
+        run: node --test .github/scripts/build-metadata.test.mjs
+      - name: Check packaging script
+        run: bash -n build.sh
+      - run: npm ci --no-audit --no-fund
+      # 本地默认使用 Chrome，CI 使用与锁文件中 Playwright 配套的 Chromium。
+      - name: Install Chromium
+        run: npx playwright install --with-deps --no-shell chromium
+      - name: Run Shuttle browser tests
+        env:
+          SHUTTLE_BROWSER: chromium
+        run: npm test
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      # 某个平台失败时，其余平台仍继续，方便下载成功的产物并排查问题。
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            platform: darwin-aarch64
+            mode: macos-arm
+            installer: aarch64.dmg
+          - os: macos-15
+            target: x86_64-apple-darwin
+            platform: darwin-x86_64
+            mode: macos-intel
+            installer: x64.dmg
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+            mode: windows64
+            installer: x64-setup.exe
+    defaults:
+      run:
+        # Windows 使用 Git Bash，复用 build.sh 的 MSVC 原生构建分支。
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+      - name: Build release installer
+        env:
+          BUILD_MODE: ${{ matrix.mode }}
+        # build.sh 负责 npm ci、前端构建、--locked 编译及版本目录归档。
+        run: bash build.sh "$BUILD_MODE"
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: Shuttle-${{ needs.prepare.outputs.version }}-${{ matrix.platform }}
+          path: release/${{ needs.prepare.outputs.version }}/${{ matrix.platform }}/Shuttle_${{ needs.prepare.outputs.version }}_${{ matrix.installer }}
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+  release:
+    name: Create draft release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: Shuttle-${{ needs.prepare.outputs.version }}-*
+          path: installers
+          merge-multiple: true
+      - name: Check complete installer set
+        shell: bash
+        run: |
+          # 只接受本版本的三个安装包，缺件或空文件时不创建草稿。
+          for installer in installers/Shuttle_"${VERSION}"_{aarch64.dmg,x64.dmg,x64-setup.exe}; do
+            if [[ ! -f "$installer" || ! -s "$installer" ]]; then
+              echo "::error::安装包缺失或为空：$installer"
+              exit 1
+            fi
+          done
+      - name: Create or reuse draft
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const tag = process.env.RELEASE_TAG;
+            // 按标签查询只能保证找到已发布版本。分页列表也包含有写权限时可见的草稿。
+            const matches = await github.paginate(
+              github.rest.repos.listReleases,
+              { owner, repo, per_page: 100 },
+              ({ data }) => data.filter(release => release.tag_name === tag),
+            );
+            if (matches.some(release => !release.draft)) {
+              throw new Error(`${tag} 已发布，拒绝覆盖其安装包。`);
+            }
+            if (matches.length > 1) {
+              throw new Error(`${tag} 存在多个草稿，请先核对再重跑。`);
+            }
+            const [release] = matches;
+            if (release) {
+              core.info(`复用草稿 ${release.html_url}`);
+            } else {
+              await github.rest.repos.createRelease({
+                owner, repo,
+                tag_name: tag,
+                name: `Shuttle ${tag}`,
+                draft: true,
+                prerelease: tag.split('+')[0].includes('-'),
+                body: [
+                  '安装包：macOS Apple Silicon、macOS Intel、Windows x64。',
+                  'Windows 版暂不支持后台命令和终端执行。',
+                  '',
+                  '此构建未配置开发者证书签名与 Apple 公证。',
+                  '请完成安装与运行验证后，手动发布此草稿。',
+                ].join('\n'),
+              });
+            }
+      - name: Upload draft assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        # 重跑只替换草稿同名附件；上一步拒绝修改已经发布的版本。
+        run: gh release upload "$RELEASE_TAG" installers/Shuttle_"${VERSION}"_{aarch64.dmg,x64.dmg,x64-setup.exe} --clobber

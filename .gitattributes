@@ -1,0 +1,2 @@
+# Windows runner 通过 Git Bash 执行打包脚本，检出时也要保留 LF。
+/build.sh text eol=lf
